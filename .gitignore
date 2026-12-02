@@ -66,3 +66,9 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Visual Studio / emulator output
+.vs/
+out/
+*.ppm
+*.wav

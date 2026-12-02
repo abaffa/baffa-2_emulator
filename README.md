@@ -1,7 +1,6 @@
-This is a Z80 CPM Emulator - based on CP/M on breadboard by Grant Searle (http://searle.x10host.com/cpm/index.html)  
-The emulator was the landmark for [Baffa-2 Homebrew Microcomputer Project](https://baffa-2.baffasoft.com.br/)  
-CP/M Disk Manager is available at https://github.com/abaffa/cpm_disk_manager  
-Project may be compiled using GCC/Mingw and Microsoft Visual C++
+This emulator was the starting point for the [Baffa-2 Homebrew Microcomputer Project](https://baffa-2.baffasoft.com.br/).
+- **CP/M Disk Manager**: a companion tool for managing CP/M disk images, available at [github.com/abaffa/cpm_disk_manager](https://github.com/abaffa/cpm_disk_manager).
+The project can be compiled with **GCC/MinGW** or **Microsoft Visual C++**. See [BUILDING.md](BUILDING.md) for detailed instructions.
 
 # Baffa-2 Emulator
 
