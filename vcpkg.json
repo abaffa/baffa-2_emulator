@@ -1,0 +1,6 @@
+{
+  "name": "baffa2emu",
+  "version-string": "0.2",
+  "description": "Baffa 2+ (Baffa CPM SBC2, Z180) emulator",
+  "dependencies": [ "sdl2" ]
+}
