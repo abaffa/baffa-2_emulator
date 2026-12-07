@@ -30,6 +30,7 @@
 #include "host/audio.h"
 #include "host/terminal.h"
 #include "host/video.h"
+#include "host/vt100.h"
 
 using Clock = std::chrono::steady_clock;
 static uint64_t nowMs() {
@@ -55,6 +56,9 @@ static void usage() {
         "  --swap-ports        terminal on serial 1, modem on serial 0 (Z180: JP4/JP8; Z80: SIO B/A)\n"
         "  --no-throttle       run as fast as possible\n"
         "  --trace FILE        log every executed PC (logical, physical) to FILE\n"
+        "  --vt100             console on VT100 Term (RP2040 VGA terminal: ANSI, 256 colours,\n"
+        "                      graphics extension) in an SDL2 window instead of this terminal.\n"
+        "                      With --tms the TMS9918 uses the same window (F11 switches)\n"
         "  --tms               add a TMS9918 card (B0h-BFh, mirror A0h-AFh, /INT0) in an SDL2 window\n"
         "  --tms-port HEX      TMS9918 at a single port pair instead (e.g. 98 = 98h/99h)\n"
         "  --scale N           TMS window scale (default 3)\n"
@@ -84,7 +88,7 @@ int main(int argc, char** argv) {
 #endif
     std::string tracePath;
     int scale = 3;
-    bool tmsTest = false, snTest = false;
+    bool tmsTest = false, snTest = false, useVt100 = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -105,6 +109,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-throttle") throttle = false;
         else if (a == "--trace") tracePath = next();
         else if (a == "--tms") cfg.tmsEnabled = true;
+        else if (a == "--vt100") useVt100 = true;
         else if (a == "--tms-port") { cfg.tmsEnabled = true; cfg.tmsBase = uint8_t(std::strtoul(next(), nullptr, 16) & 0xFE); cfg.tmsMask = 0xFE; }
         else if (a == "--scale") scale = std::max(1, std::atoi(next()));
         else if (a == "--tms-test") { tmsTest = true; cfg.tmsEnabled = true; }
@@ -165,7 +170,16 @@ int main(int argc, char** argv) {
     // ---- TMS9918 window
     VideoOut video;
     video.gameMode = cfg.gameportEnabled;              // game keys go to the gameport by default
-    if (cfg.tmsEnabled && !video.open(useZ80 ? "Baffa-2 Z80 - TMS9918" : "Baffa 2+ - TMS9918", TMS9918::WIDTH, TMS9918::HEIGHT, scale)) {
+    const std::string machineTitle = useZ80 ? "Baffa-2 Z80" : "Baffa 2+";
+    std::unique_ptr<Vt100Terminal> vt;                 // --vt100: console in the window
+    if (useVt100 && !tmsTest) {
+        if (!video.open(machineTitle + " - VT100 Term", Vt100Terminal::WIDTH, Vt100Terminal::HEIGHT, 1)) {
+            std::fprintf(stderr, "--vt100 needs an SDL2 window: %s\n", video.lastError.c_str());
+            return 1;
+        }
+        vt = std::make_unique<Vt100Terminal>();
+        video.viewKey = cfg.tmsEnabled;                 // F11: VT100 <-> TMS9918
+    } else if (cfg.tmsEnabled && !video.open(machineTitle + " - TMS9918", TMS9918::WIDTH, TMS9918::HEIGHT, scale)) {
         std::fprintf(stderr, "warning: TMS9918 window unavailable: %s\n", video.lastError.c_str());
     }
     if (tmsTest) {                                       // colour bars + a bouncing sprite
@@ -233,7 +247,7 @@ int main(int argc, char** argv) {
     } else {
         std::fprintf(stderr, "no --sd/--cf given: no disk\r\n");
     }
-    board.attachSerial(swap ? 1 : 0, &term);
+    board.attachSerial(swap ? 1 : 0, vt ? static_cast<ISerialEndpoint*>(vt.get()) : &term);
     board.attachSerial(swap ? 0 : 1, modem.get());
     std::fprintf(stderr, "machine: %s\r\n", board.name());
     board.reset();
@@ -245,10 +259,23 @@ int main(int argc, char** argv) {
             std::fprintf(traceFile, "%04X %05X\n", pc, unsigned(traceBoard->translate(pc)));
         });
 
+    // --vt100: the window shows the terminal, or the TMS9918 while its display is enabled
+    // (register 1 bit 6) or after F11. In the terminal view the keys go to VT100 Term.
+    bool showTms = false, tmsDisplay = false;
+    std::string vtTitle;
+    uint64_t nextVtFrame = 0;
+    if (vt) {
+        video.gameMode = false;                         // F12 still turns the gameport on
+        video.onKeyEvent = [&](int sc, int key, int mod, bool down) {
+            return !showTms && vt->keyEvent(sc, key, mod, down);
+        };
+    }
+
     auto last = Clock::now();
     double debt = 0;                                  // PHI clocks owed to real time
-    while (!term.quitRequested) {
+    while (!term.quitRequested && !(vt && vt->quitRequested)) {
         if (term.resetRequested) { term.resetRequested = false; board.reset(); }
+        if (vt && vt->resetRequested) { vt->resetRequested = false; board.reset(); }
 
         const auto now = Clock::now();
         const double dt = std::chrono::duration<double>(now - last).count();
@@ -259,8 +286,22 @@ int main(int argc, char** argv) {
 
         if (debt >= 1) debt -= double(board.run(uint64_t(debt)));
 
-        if (board.takeFrame()) video.present(board.tms.frame());
-        video.poll([&](uint8_t c) { term.inject(c); },    // keys typed in the TMS window -> console
+        if (vt) {
+            const bool on = cfg.tmsEnabled && (board.tms.reg(1) & 0x40);
+            if (on != tmsDisplay) { tmsDisplay = on; showTms = on; nextVtFrame = 0; }
+            if (video.viewToggled) { video.viewToggled = false; showTms = !showTms; nextVtFrame = 0; }
+            const std::string title = machineTitle + (showTms ? " - TMS9918 (F11: VT100 Term)"
+                                    : cfg.tmsEnabled ? " - VT100 Term (F11: TMS9918)" : " - VT100 Term");
+            if (title != vtTitle) { vtTitle = title; video.setBaseTitle(title); }
+            video.textInput = showTms || !vt->rawKeyboard();
+            const bool tmsFrame = board.takeFrame();
+            if (showTms) { if (tmsFrame) video.present(board.tms.frame(), TMS9918::WIDTH, TMS9918::HEIGHT); }
+            else if (nowMs() >= nextVtFrame) {
+                video.present(vt->frame(), Vt100Terminal::WIDTH, Vt100Terminal::HEIGHT);
+                nextVtFrame = nowMs() + 16;
+            }
+        } else if (board.takeFrame()) video.present(board.tms.frame());
+        video.poll([&](uint8_t c) { if (vt) vt->key(c); else term.inject(c); },  // keys typed in the window -> console
                    [&](int pad, bool down) {              // game keys -> BaffaVision Gameport
                        if (pad >= 1 && pad <= 12) board.gameport.setKey(pad, down);
                        else if (pad >= PAD_UP && pad <= PAD_FIRE2)
@@ -270,6 +311,7 @@ int main(int argc, char** argv) {
 
         const uint64_t ms = nowMs();
         term.poll(ms);
+        if (vt) vt->poll(ms);
         modem->poll(ms);
         audio.pump(dt);
 

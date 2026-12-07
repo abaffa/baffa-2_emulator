@@ -40,6 +40,19 @@ void VideoOut::present(const uint32_t* argb) {
     SDL_RenderPresent(ren);
 }
 
+void VideoOut::present(const uint32_t* argb, int w, int h) {
+    if (!win_) return;
+    if (w != w_ || h != h_) {                           // new size: new texture
+        auto* ren = static_cast<SDL_Renderer*>(ren_);
+        SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+        if (!tex) return;
+        SDL_DestroyTexture(static_cast<SDL_Texture*>(tex_));
+        tex_ = tex; w_ = w; h_ = h;
+        SDL_RenderSetLogicalSize(ren, w, h);
+    }
+    present(argb);
+}
+
 void VideoOut::setTitle() {
     if (!win_) return;
     const std::string t = title_ + (gameMode ? "  [JOGO: 1-0 - = setas Z Espaco | F12 = teclado]"
@@ -82,13 +95,14 @@ void VideoOut::poll(const std::function<void(uint8_t)>& onKey, const std::functi
             if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) releaseAll();
             break;
         case SDL_TEXTINPUT:                               // printable text (UTF-8: keep ASCII)
-            for (const char* p = e.text.text; *p; ++p) {
+            for (const char* p = e.text.text; *p && textInput; ++p) {
                 if (uint8_t(*p) >= 0x80) continue;
                 if (gameMode && onPad && padForChar(*p)) continue;   // it is a game key
                 onKey(uint8_t(*p));
             }
             break;
         case SDL_KEYUP:
+            if (onKeyEvent && onKeyEvent(e.key.keysym.scancode, e.key.keysym.sym, e.key.keysym.mod, false)) break;
             if (gameMode && onPad) {
                 const int pad = padFor(e.key.keysym.sym);
                 if (pad && held_[pad]) { held_[pad] = false; onPad(pad, false); }
@@ -97,6 +111,8 @@ void VideoOut::poll(const std::function<void(uint8_t)>& onKey, const std::functi
         case SDL_KEYDOWN: {
             const SDL_Keycode k = e.key.keysym.sym;
             if (k == SDLK_F12) { gameMode = !gameMode; releaseAll(); setTitle(); break; }
+            if (k == SDLK_F11 && viewKey) { viewToggled = true; releaseAll(); break; }
+            if (onKeyEvent && onKeyEvent(e.key.keysym.scancode, k, e.key.keysym.mod, true)) break;
             if (gameMode && onPad) {
                 if (const int pad = padFor(k)) {
                     if (!held_[pad]) { held_[pad] = true; onPad(pad, true); }
@@ -132,6 +148,7 @@ bool VideoOut::open(const std::string&, int, int, int) {
     return false;
 }
 void VideoOut::present(const uint32_t*) {}
+void VideoOut::present(const uint32_t*, int, int) {}
 void VideoOut::poll(const std::function<void(uint8_t)>&, const std::function<void(int, bool)>&) {}
 void VideoOut::setTitle() {}
 

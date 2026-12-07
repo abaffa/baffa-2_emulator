@@ -17,6 +17,8 @@ public:
     ~VideoOut();
     bool open(const std::string& title, int w, int h, int scale);
     void present(const uint32_t* argb);                 // w*h pixels, 0xAARRGGBB
+    void present(const uint32_t* argb, int w, int h);   // other size (window shared, --vt100)
+    void setBaseTitle(const std::string& title) { title_ = title; setTitle(); }
     // Pump window events. In game mode the mapped keys go to onPad (and are NOT typed);
     // everything else goes to onKey as bytes a serial terminal would send.
     // Mapping (only while the window has focus): 1-9 -> S1-S9, 0 -> S10, '-' -> S11,
@@ -25,6 +27,11 @@ public:
     void poll(const std::function<void(uint8_t)>& onKey,
               const std::function<void(int, bool)>& onPad = nullptr);
     bool gameMode = false;
+    // --vt100: key down/up (SDL scancode, keycode, modifiers) offered first; true = used
+    std::function<bool(int, int, int, bool)> onKeyEvent;
+    bool textInput = true;             // false: typed text is not forwarded (game keyboard)
+    bool viewKey = false;              // F11 sets viewToggled (VT100 <-> TMS9918 view)
+    bool viewToggled = false;
     bool isOpen() const { return win_ != nullptr; }
     bool closeRequested = false;
     std::string lastError;
