@@ -142,6 +142,7 @@ void z180asci_device_reset(struct z180asci_device *device)
 //-------------------------------------------------
 //  check_interrupts -
 //-------------------------------------------------
+/*
 void z180asci_channel_check_interrupts(struct z180asci_channel *ch)
 {
 	LOG("%s Channel %d %s \n",ch->m_uart->m_tag, ch->m_index, FUNCNAME);
@@ -155,7 +156,53 @@ void z180asci_channel_check_interrupts(struct z180asci_channel *ch)
 	}
 	//device->m_out_int_cb(device, state); // we don't have an external interrupt line to assert
 }
+*/
+/*
+void z180asci_channel_check_interrupts(
+	struct z180asci_channel* ch)
+{
+	LOG("%s Channel %d %s \n", ch->m_uart->m_tag, ch->m_index, FUNCNAME);
 
+	int tx_irq =
+		(ch->m_stat & (STAT_TDRE | STAT_TIE))
+		== (STAT_TDRE | STAT_TIE);
+
+	int rx_irq =
+		(ch->m_stat & STAT_RIE) &&
+		(
+			(ch->m_index == 0 && !ch->m_dcd) ||
+			(ch->m_stat & (
+				STAT_RDRF |
+				STAT_OVRN |
+				STAT_PE |
+				STAT_FE
+				))
+			);
+
+	z180_set_asci_irq(
+		ch->m_uart->m_owner,
+		ch->m_index,
+		tx_irq || rx_irq
+	);
+}
+*/
+
+void z180asci_channel_check_interrupts(
+	struct z180asci_channel* ch)
+{
+	z180_set_asci_irq(
+		ch->m_uart->m_owner,
+		ch->m_index,
+		((ch->m_stat & (STAT_TDRE | STAT_TIE))
+			== (STAT_TDRE | STAT_TIE))
+		||
+		((ch->m_stat & STAT_RIE) &&
+			((ch->m_index == 0 && !ch->m_dcd)
+				||
+				(ch->m_stat &
+					(STAT_RDRF | STAT_OVRN | STAT_PE | STAT_FE))))
+	);
+}
 
 //-------------------------------------------------
 //  start - channel startup
