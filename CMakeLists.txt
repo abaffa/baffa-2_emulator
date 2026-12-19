@@ -35,10 +35,17 @@ target_compile_options(z180emu PRIVATE ${QUIET_FLAGS})   # upstream C89 code: si
 add_executable(baffa2emu
   src/main.cpp
   src/board.cpp
+  src/board_z80.cpp
+  src/machine.cpp
   src/core/z180_cpu.cpp
+  src/core/z80_cpu.cpp
   src/dev/esp_modem.cpp
+  src/dev/tms9918.cpp
   src/host/terminal.cpp
-  src/host/audio.cpp)
+  src/host/audio.cpp
+  src/host/video.cpp
+  src/host/vt100.cpp
+)
 target_include_directories(baffa2emu PRIVATE src)
 target_compile_options(baffa2emu PRIVATE ${WARN_FLAGS})
 target_link_libraries(baffa2emu PRIVATE z180emu)
@@ -70,7 +77,13 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Tests
-add_executable(test_devices tests/test_devices.cpp src/board.cpp src/core/z180_cpu.cpp)
+add_executable(test_devices
+  tests/test_devices.cpp
+  src/board.cpp
+  src/machine.cpp
+  src/core/z180_cpu.cpp
+  src/dev/tms9918.cpp
+)
 target_include_directories(test_devices PRIVATE src)
 target_link_libraries(test_devices PRIVATE z180emu)
 
