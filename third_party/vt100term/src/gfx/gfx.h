@@ -36,8 +36,9 @@
 #define GFX_ATTR_ROWS  (GFX_H / GFX_ATTR_H)   /* 60                          */
 #define GFX_TILE_BANKS 2
 #define GFX_PATTERNS   256
-#define GFX_POOL_SIZE  16384                  /* pattern (sprite) memory      */
-#define GFX_BATCH_SIZE 4096                   /* bytes of commands per frame  */
+#define GFX_POOL_SIZE  32768                  /* pattern (sprite) memory      */
+#define GFX_BATCH_SIZE 8192                   /* bytes of commands per frame  */
+#define GFX_REC_SIZE   16384                  /* recorded drawing (ESC _ U)   */
 #define GFX_PAT_MAX_W  8                      /* bytes (64 pixels)            */
 #define GFX_PAT_MAX_H  128
 
@@ -48,7 +49,7 @@ enum { GFX_ROW_TEXT, GFX_ROW_BITMAP, GFX_ROW_TILES0, GFX_ROW_TILES1, GFX_ROW_MOD
 #define GFX_EV_RELEASE 0x02                   /* + HID usage                  */
 #define GFX_EV_QUERY   0x05                   /* + 'G' + version              */
 #define GFX_EV_FRAME   0x06                   /* + frame number (0..255)      */
-#define GFX_VERSION    2
+#define GFX_VERSION    3
 
 /* read by the renderer (core 1) */
 extern uint8_t  gfx_bitmap[GFX_H][GFX_BPL];

@@ -18,6 +18,8 @@
      T   bank first count         count*16      no    define tiles (count 0 = 256)
      P   x y mode c               -             yes   plot one pixel
      N   x1 y1 x2 y2 mode c       -             yes   line, box or filled box
+     J   x y mode c n             n dx,dy pairs yes   polyline (signed byte steps)
+     U   flags                    -             yes   record / erase the drawing
      Z   cx cy r aspect mode c sx sy ex ey      yes   circle, ellipse or arc
      S   plane pat x y            -             yes   sprite plane: move (XOR)
      F   x y mode c               -             no    paint (flood fill)
@@ -31,7 +33,7 @@
    Frames: ops between '[' and ']' go to the open batch buffer. ']' hands the
    buffer to core 1, which executes it right after the last visible scanline
    (gfx_vblank), within a time budget, while core 0 fills the other buffer.
-   If both buffers are in use, core 0 waits (at most one frame); this paces a
+   If both buffers are in use, core 0 waits (about two vblanks); this paces a
    program that sends frames faster than 60 per second. Ops outside a frame
    and the definition ops (D L T) are executed at once by core 0, after the
    pending frame (if any) has been drawn.
@@ -52,7 +54,7 @@
 #endif
 
 #define VBLANK_BUDGET_US 1000         /* of the 1430 us of blanking          */
-#define WAIT_TIMEOUT_US  100000       /* core 1 not running: do it on core 0 */
+#define WAIT_TIMEOUT_US  100000       /* no vblank: core 1 stopped, core 0 draws */
 
 uint8_t  gfx_bitmap[GFX_H][GFX_BPL];
 cell_t   gfx_attr[GFX_ATTR_ROWS][TERM_COLS];
@@ -84,6 +86,12 @@ static bool      kbd_raw;
 typedef struct { uint8_t pat, on; int16_t x, y; } plane_t;
 static plane_t   planes[GFX_PLANES];
 
+/* recorded drawing (ESC _ U): copies of the P N Z J packets executed while
+   recording, replayed as erase by the next U with bit 0 */
+static uint8_t   rec[GFX_REC_SIZE];
+static uint32_t  rec_len;
+static bool      rec_on;
+
 /* paint: stack of seeds */
 #define FILL_STACK 2048
 static int16_t   fstack[FILL_STACK][2];
@@ -97,12 +105,13 @@ static const opdef_t ops[] = {
   { 'G', 5, F_BATCH | F_DATA },
   { 'D', 3, F_DATA }, { 'L', 4, F_DATA }, { 'T', 3, F_DATA },
   { 'P', 6, F_BATCH }, { 'N', 10, F_BATCH }, { 'Z', 18, F_BATCH }, { 'S', 6, F_BATCH },
+  { 'J', 7, F_BATCH | F_DATA }, { 'U', 1, F_BATCH },
   { 'F', 6, 0 }, { '?', 4, 0 },
   { '[', 0, 0 }, { ']', 1, 0 }, { 'K', 1, 0 }, { 'R', 0, 0 }, { 'Q', 0, 0 },
 };
 
 static const opdef_t *cur;
-static uint8_t   pkt[6 + 255];
+static uint8_t   pkt[8 + 2 * 255];               /* J: header + 255 steps */
 static uint32_t  pkt_len, pkt_need;
 static bool      in_data;
 static uint32_t  data_left;
@@ -180,7 +189,7 @@ static void __not_in_flash_func(fill_attr)( int x, int y, int w, int h, uint8_t 
    ------------------------------------------------------------------------ */
 enum { DM_SET, DM_CLEAR, DM_XOR, DM_BOX = 4, DM_FILL = 8, DM_ARC = 16, DM_NOATTR = 0x80 };
 
-static void __not_in_flash_func(plot)( int x, int y, uint8_t mode, uint8_t c ){
+static inline __attribute__((always_inline)) void plot_i( int x, int y, uint8_t mode, uint8_t c ){
   if( (unsigned)x >= GFX_W || (unsigned)y >= GFX_H ) return;
   uint8_t *b = &gfx_bitmap[y][x >> 3];
   const uint8_t m = (uint8_t)(0x80 >> (x & 7));
@@ -195,8 +204,64 @@ static void __not_in_flash_func(plot)( int x, int y, uint8_t mode, uint8_t c ){
   }
 }
 
+static void __not_in_flash_func(plot)( int x, int y, uint8_t mode, uint8_t c ){
+  plot_i( x, y, mode, c );
+}
+
 static inline bool pixel( int x, int y ){
   return (gfx_bitmap[y][x >> 3] << (x & 7)) & 0x80;
+}
+
+/* does this mode give the touched 8x8 blocks the foreground colour? */
+static inline bool sets_attr( uint8_t mode ){
+  return !(mode & DM_NOATTR) && (mode & 3) != DM_CLEAR;
+}
+
+/* foreground c on attribute cells [b0..b1] of attribute row ar */
+static inline void attr_fg( int ar, int b0, int b1, uint8_t c ){
+  cell_t *a = &gfx_attr[ar][b0];
+  const uint32_t f = (uint32_t)c << 8;
+  for( int n = b1 - b0; n >= 0; n--, a++ ) *a = (*a & ~0xFF00u) | f;
+}
+
+/* bitmap bits of pixels x0..x1 (clipped, x0 <= x1) of line y, no attributes:
+   edge bytes with a mask, whole bytes in between (words when aligned).
+   Core 1 code: no memset, which the SDK keeps in flash */
+#if defined(__GNUC__) && !defined(__clang__)
+#define NO_LIBCALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NO_LIBCALLS
+#endif
+static void NO_LIBCALLS __not_in_flash_func(span)( int x0, int x1, int y, uint8_t mode ){
+  uint8_t *row = gfx_bitmap[y];
+  int b0 = x0 >> 3, b1 = x1 >> 3;
+  uint8_t m0 = (uint8_t)(0xFFu >> (x0 & 7));
+  const uint8_t m1 = (uint8_t)(0xFFu << (7 - (x1 & 7)));
+  const int op = mode & 3;
+  if( b0 == b1 ) m0 &= m1;
+  switch( op ){
+    case DM_SET:   row[b0] |= m0; break;
+    case DM_CLEAR: row[b0] &= (uint8_t)~m0; break;
+    default:       row[b0] ^= m0; break;
+  }
+  if( b0 == b1 ) return;
+  int i = b0 + 1;
+  if( op == DM_SET || op == DM_CLEAR ){
+    const uint8_t v = op == DM_SET ? 0xFF : 0x00;
+    for( ; i < b1 && ((uintptr_t)(row + i) & 3); i++ ) row[i] = v;
+    const uint32_t w = v * 0x01010101u;
+    for( ; i + 4 <= b1; i += 4 ) *(uint32_t *)(row + i) = w;
+    for( ; i < b1; i++ ) row[i] = v;
+  } else {
+    for( ; i < b1 && ((uintptr_t)(row + i) & 3); i++ ) row[i] ^= 0xFF;
+    for( ; i + 4 <= b1; i += 4 ) *(uint32_t *)(row + i) ^= 0xFFFFFFFFu;
+    for( ; i < b1; i++ ) row[i] ^= 0xFF;
+  }
+  switch( op ){
+    case DM_SET:   row[b1] |= m1; break;
+    case DM_CLEAR: row[b1] &= (uint8_t)~m1; break;
+    default:       row[b1] ^= m1; break;
+  }
 }
 
 static void __not_in_flash_func(hline)( int x0, int x1, int y, uint8_t mode, uint8_t c ){
@@ -204,16 +269,106 @@ static void __not_in_flash_func(hline)( int x0, int x1, int y, uint8_t mode, uin
   if( (unsigned)y >= GFX_H || x1 < 0 || x0 >= GFX_W ) return;
   if( x0 < 0 ) x0 = 0;
   if( x1 >= GFX_W ) x1 = GFX_W - 1;
-  for( int x=x0; x<=x1; x++ ) plot( x, y, mode, c );
+  span( x0, x1, y, mode );
+  if( sets_attr( mode ) ) attr_fg( y >> 3, x0 >> 3, x1 >> 3, c );
 }
 
-static void __not_in_flash_func(line)( int x0, int y0, int x1, int y1, uint8_t mode, uint8_t c ){
+/* pixels (x, y0..y1), y0 <= y1, clipped here */
+static void __not_in_flash_func(vline)( int x, int y0, int y1, uint8_t mode, uint8_t c ){
+  if( (unsigned)x >= GFX_W || y1 < 0 || y0 >= GFX_H ) return;
+  if( y0 < 0 ) y0 = 0;
+  if( y1 >= GFX_H ) y1 = GFX_H - 1;
+  uint8_t *b = &gfx_bitmap[y0][x >> 3];
+  const uint8_t m = (uint8_t)(0x80 >> (x & 7));
+  switch( mode & 3 ){
+    case DM_SET:   for( int y=y0; y<=y1; y++, b += GFX_BPL ) *b |= m; break;
+    case DM_CLEAR: for( int y=y0; y<=y1; y++, b += GFX_BPL ) *b &= (uint8_t)~m; break;
+    default:       for( int y=y0; y<=y1; y++, b += GFX_BPL ) *b ^= m; break;
+  }
+  if( sets_attr( mode ) )
+    for( int ar = y0 >> 3; ar <= (y1 >> 3); ar++ ) attr_fg( ar, x >> 3, x >> 3, c );
+}
+
+/* Bresenham; the attribute is written once per 8x8 block entered.
+   skip: bit 0 leaves out the first pixel, bit 1 the last (polyline joints) */
+enum { SKIP_FIRST = 1, SKIP_LAST = 2 };
+static void __not_in_flash_func(line)( int x0, int y0, int x1, int y1, uint8_t mode, uint8_t c, int skip ){
+  if( y0 == y1 || x0 == x1 ){                       /* straight: move the ends */
+    const int hor = y0 == y1;
+    int a = hor ? x0 : y0, b = hor ? x1 : y1;
+    const int st = b > a ? 1 : -1;
+    if( skip & SKIP_FIRST ){ if( a == b ) return; a += st; }
+    if( skip & SKIP_LAST ){  if( a == b ) return; b -= st; }
+    if( a > b ){ int t = a; a = b; b = t; }
+    if( hor ) hline( a, b, y0, mode, c ); else vline( x0, a, b, mode, c );
+    return;
+  }
   int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
   int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
   int err = dx + dy;
+  const int op = mode & 3;
+  const bool attr = sets_attr( mode );
+  const uint32_t f = (uint32_t)c << 8;
+  if( (unsigned)x0 < GFX_W && (unsigned)y0 < GFX_H &&
+      (unsigned)x1 < GFX_W && (unsigned)y1 < GFX_H ){
+    /* both ends visible: every pixel is. A byte pointer and a mask are
+       stepped; the pixel count is max(|dx|, |dy|) + 1 (the major axis moves
+       at every step); one loop per operation and x direction */
+    uint8_t *b = &gfx_bitmap[y0][x0 >> 3];
+    cell_t  *a = &gfx_attr[y0 >> 3][x0 >> 3];
+    uint32_t m = 0x80u >> (x0 & 7);
+    const int bstep = sy * GFX_BPL, astep = sy * TERM_COLS;
+    int yc = sy > 0 ? 8 - (y0 & 7) : (y0 & 7) + 1;     /* lines left in block */
+    int n = (dx > -dy ? dx : -dy) + 1;
+    bool fresh = attr;
+#define L_XR  { m >>= 1; if( !m ){ m = 0x80; b++; a++; fresh = attr; } }
+#define L_XL  { m <<= 1; if( m > 0x80 ){ m = 0x01; b--; a--; fresh = attr; } }
+#define L_STEP(XSTEP) {                                                      \
+      const int e2 = 2 * err;                                                \
+      if( e2 >= dy ){ err += dy; XSTEP }                                     \
+      if( e2 <= dx ){ err += dx; b += bstep;                                 \
+                      if( --yc == 0 ){ yc = 8; a += astep; fresh = attr; } } }
+#define L_RUN(APPLY, XSTEP) {                                                \
+      if( skip & SKIP_FIRST ){ n--; L_STEP(XSTEP) }                          \
+      if( skip & SKIP_LAST ) n--;                                            \
+      while( n > 0 ){                                                        \
+        APPLY;                                                               \
+        if( fresh ){ *a = (*a & ~0xFF00u) | f; fresh = false; }              \
+        if( --n ) L_STEP(XSTEP)                                              \
+      } }
+    if( sx > 0 ) switch( op ){
+      case DM_SET:   L_RUN( *b |= (uint8_t)m, L_XR ); break;
+      case DM_CLEAR: L_RUN( *b &= (uint8_t)~m, L_XR ); break;
+      default:       L_RUN( *b ^= (uint8_t)m, L_XR ); break;
+    } else switch( op ){
+      case DM_SET:   L_RUN( *b |= (uint8_t)m, L_XL ); break;
+      case DM_CLEAR: L_RUN( *b &= (uint8_t)~m, L_XL ); break;
+      default:       L_RUN( *b ^= (uint8_t)m, L_XL ); break;
+    }
+#undef L_XR
+#undef L_XL
+#undef L_STEP
+#undef L_RUN
+    return;
+  }
+  cell_t *last = NULL;
+  bool first = (skip & SKIP_FIRST) != 0;
   for( ;; ){
-    plot( x0, y0, mode, c );
-    if( x0 == x1 && y0 == y1 ) break;
+    const bool end = x0 == x1 && y0 == y1;
+    if( !first && !(end && (skip & SKIP_LAST)) &&
+        (unsigned)x0 < GFX_W && (unsigned)y0 < GFX_H ){
+      uint8_t *b = &gfx_bitmap[y0][x0 >> 3];
+      const uint8_t m = (uint8_t)(0x80 >> (x0 & 7));
+      if( op == DM_SET ) *b |= m;
+      else if( op == DM_CLEAR ) *b &= (uint8_t)~m;
+      else *b ^= m;
+      if( attr ){
+        cell_t *a = &gfx_attr[y0 >> 3][x0 >> 3];
+        if( a != last ){ *a = (*a & ~0xFF00u) | f; last = a; }
+      }
+    }
+    first = false;
+    if( end ) break;
     int e2 = 2 * err;
     if( e2 >= dy ){ err += dy; x0 += sx; }
     if( e2 <= dx ){ err += dx; y0 += sy; }
@@ -223,42 +378,102 @@ static void __not_in_flash_func(line)( int x0, int y0, int x1, int y1, uint8_t m
 static void __not_in_flash_func(box)( int x0, int y0, int x1, int y1, uint8_t mode, uint8_t c ){
   if( y0 > y1 ){ int t = y0; y0 = y1; y1 = t; }
   if( mode & DM_FILL ){
+    if( x0 > x1 ){ int t = x0; x0 = x1; x1 = t; }
     if( y0 < 0 ) y0 = 0;
     if( y1 >= GFX_H ) y1 = GFX_H - 1;
-    for( int y=y0; y<=y1; y++ ) hline( x0, x1, y, mode, c );
+    if( x0 < 0 ) x0 = 0;
+    if( x1 >= GFX_W ) x1 = GFX_W - 1;
+    if( y0 > y1 || x0 > x1 ) return;
+    for( int y=y0; y<=y1; y++ ) span( x0, x1, y, mode );
+    if( sets_attr( mode ) )                          /* once per block row */
+      for( int ar = y0 >> 3; ar <= (y1 >> 3); ar++ ) attr_fg( ar, x0 >> 3, x1 >> 3, c );
     return;
   }
   hline( x0, x1, y0, mode, c );                     /* each pixel once (XOR) */
   if( y1 != y0 ) hline( x0, x1, y1, mode, c );
-  for( int y=y0+1; y<y1; y++ ){
-    plot( x0, y, mode, c );
-    if( x1 != x0 ) plot( x1, y, mode, c );
+  if( y1 - y0 >= 2 ){
+    vline( x0, y0 + 1, y1 - 1, mode, c );
+    if( x1 != x0 ) vline( x1, y0 + 1, y1 - 1, mode, c );
   }
 }
 
-/* arc test: P = (px, py) with y up, arc counter-clockwise from S to E */
+/* arc test: P = (px, py) with y up, arc counter-clockwise from S to E.
+   The S x E terms are fixed per circle (circle() sets them); the per-pixel
+   products fit in 32 bits (|S|,|E| <= 32768, |P| <= 4095): no 64-bit helpers */
 static int32_t arc_s[2], arc_e[2];
+static bool    arc_same, arc_small;                 /* S == E direction, cse >= 0 */
 static bool __not_in_flash_func(in_arc)( int px, int py ){
-  int64_t cse = (int64_t)arc_s[0] * arc_e[1] - (int64_t)arc_s[1] * arc_e[0];
-  int64_t csp = (int64_t)arc_s[0] * py - (int64_t)arc_s[1] * px;
-  int64_t cpe = (int64_t)px * arc_e[1] - (int64_t)py * arc_e[0];
-  if( cse == 0 && (int64_t)arc_s[0] * arc_e[0] + (int64_t)arc_s[1] * arc_e[1] > 0 ) return true;
-  if( cse >= 0 ) return csp >= 0 && cpe >= 0;       /* up to 180 degrees  */
+  if( arc_same ) return true;
+  int32_t csp = arc_s[0] * py - arc_s[1] * px;
+  int32_t cpe = px * arc_e[1] - py * arc_e[0];
+  if( arc_small ) return csp >= 0 && cpe >= 0;       /* up to 180 degrees  */
   return !(csp < 0 && cpe < 0);                      /* more than 180      */
 }
 
-static void __not_in_flash_func(plot4)( int cx, int cy, int dx, int dy, uint8_t mode, uint8_t c ){
-  const int pts[4][2] = { { dx, dy }, { -dx, dy }, { dx, -dy }, { -dx, -dy } };
-  const int n = (dx && dy) ? 4 : (dx || dy) ? 2 : 1; /* no point twice (XOR) */
-  for( int i=0; i<n; i++ ){
-    int px = pts[i][0], py = pts[i][1];
-    if( !dx && i == 1 ){ px = 0; py = -dy; }
-    if( (mode & DM_ARC) && !in_arc( px, -py ) ) continue;
-    plot( cx + px, cy + py, mode, c );
+/* the 4 symmetric points, each one once (XOR): (dx,dy) (-dx,dy) (dx,-dy) (-dx,-dy) */
+static inline __attribute__((always_inline)) void plot4( int cx, int cy, int dx, int dy, uint8_t mode, uint8_t c ){
+  if( !(mode & DM_ARC) ){
+    plot_i( cx + dx, cy + dy, mode, c );
+    if( dx ) plot_i( cx - dx, cy + dy, mode, c );
+    if( dy ){
+      plot_i( cx + dx, cy - dy, mode, c );
+      if( dx ) plot_i( cx - dx, cy - dy, mode, c );
+    }
+    return;
+  }
+  if( in_arc( dx, -dy ) ) plot_i( cx + dx, cy + dy, mode, c );
+  if( dx && in_arc( -dx, -dy ) ) plot_i( cx - dx, cy + dy, mode, c );
+  if( dy ){
+    if( in_arc( dx, dy ) ) plot_i( cx + dx, cy - dy, mode, c );
+    if( dx && in_arc( -dx, dy ) ) plot_i( cx - dx, cy - dy, mode, c );
   }
 }
 
-/* midpoint ellipse */
+/* midpoint ellipse; 32-bit arithmetic up to radius 700 (no overflow: the
+   terms are below 2 * 700^3), the original 64-bit loop above that */
+#define ELLIPSE_LOOP(T)                                                      \
+  {                                                                          \
+    T a2 = (T)rx * rx, b2 = (T)ry * ry;                                      \
+    int x = 0, y = ry;                                                       \
+    T px = 0, py = 2 * a2 * y;                                               \
+    T p = b2 - a2 * ry + a2 / 4;                                             \
+    while( px < py ){                                                        \
+      plot4( cx, cy, x, y, mode, c );                                        \
+      x++; px += 2 * b2;                                                     \
+      if( p < 0 ) p += b2 + px;                                              \
+      else { y--; py -= 2 * a2; p += b2 + px - py; }                         \
+    }                                                                        \
+    p = REGION2_START( T );                                                  \
+    while( y >= 0 ){                                                         \
+      plot4( cx, cy, x, y, mode, c );                                        \
+      y--; py -= 2 * a2;                                                     \
+      if( p > 0 ) p += a2 - py;                                              \
+      else { x++; px += 2 * b2; p += a2 - py + px; }                         \
+    }                                                                        \
+  }
+
+/* b2 (2x+1)^2 / 4 + a2 (y-1)^2 - a2 b2 = b2 (x^2+x) + b2/4 + a2 (y-1)^2 - a2 b2.
+   The result is small (it is the midpoint error); with 32 bits the products
+   wrap but the unsigned sum is exact. 64 bits: the original expression. */
+#define REGION2_START(T) ( sizeof(T) == 4 ?                                  \
+    (T)(int32_t)( (uint32_t)b2 * ((uint32_t)x * (uint32_t)x + (uint32_t)x)    \
+                + (uint32_t)b2 / 4                                           \
+                + (uint32_t)a2 * ((uint32_t)(y - 1) * (uint32_t)(y - 1))     \
+                - (uint32_t)a2 * (uint32_t)b2 ) :                            \
+    (T)( (int64_t)b2 * (2 * (int64_t)x + 1) * (2 * (int64_t)x + 1) / 4      \
+       + (int64_t)a2 * ((int64_t)y - 1) * ((int64_t)y - 1)                  \
+       - (int64_t)a2 * b2 ) )
+
+/* unsigned n / d (d > 0) in RAM: the SDK division helper lives in flash */
+static uint32_t __not_in_flash_func(udiv)( uint32_t n, uint32_t d ){
+  uint32_t q = 0, r = 0;
+  for( int i=31; i>=0; i-- ){
+    r = (r << 1) | ((n >> i) & 1u);
+    if( r >= d ){ r -= d; q |= 1u << i; }
+  }
+  return q;
+}
+
 static void __not_in_flash_func(ellipse)( int cx, int cy, int rx, int ry, uint8_t mode, uint8_t c ){
   if( rx < 0 || ry < 0 ) return;
   if( rx > 4095 ) rx = 4095;
@@ -268,23 +483,8 @@ static void __not_in_flash_func(ellipse)( int cx, int cy, int rx, int ry, uint8_
     for( int d=1; d<=ry; d++ ) plot4( cx, cy, 0, d, mode, c );
     return;
   }
-  int64_t a2 = (int64_t)rx * rx, b2 = (int64_t)ry * ry;
-  int x = 0, y = ry;
-  int64_t px = 0, py = 2 * a2 * y;
-  int64_t p = b2 - a2 * ry + a2 / 4;
-  while( px < py ){                                  /* region 1 */
-    plot4( cx, cy, x, y, mode, c );
-    x++; px += 2 * b2;
-    if( p < 0 ) p += b2 + px;
-    else { y--; py -= 2 * a2; p += b2 + px - py; }
-  }
-  p = b2 * (2 * (int64_t)x + 1) * (2 * (int64_t)x + 1) / 4 + a2 * ((int64_t)y - 1) * ((int64_t)y - 1) - a2 * b2;
-  while( y >= 0 ){                                   /* region 2 */
-    plot4( cx, cy, x, y, mode, c );
-    y--; py -= 2 * a2;
-    if( p > 0 ) p += a2 - py;
-    else { x++; px += 2 * b2; p += a2 - py + px; }
-  }
+  if( rx <= 700 && ry <= 700 ) ELLIPSE_LOOP( int32_t )
+  else                         ELLIPSE_LOOP( int64_t )
 }
 
 static void __not_in_flash_func(circle)( const uint8_t *p ){
@@ -293,10 +493,16 @@ static void __not_in_flash_func(circle)( const uint8_t *p ){
   uint8_t mode = p[9], c = p[10];
   arc_s[0] = s16( p+11 ); arc_s[1] = s16( p+13 );
   arc_e[0] = s16( p+15 ); arc_e[1] = s16( p+17 );
+  {                                   /* S x E and S . E: compare the products */
+    const int32_t c1 = arc_s[0] * arc_e[1], c2 = arc_s[1] * arc_e[0];
+    const int32_t d1 = arc_s[0] * arc_e[0], d2 = arc_s[1] * arc_e[1];
+    arc_same  = c1 == c2 && d1 > -d2;
+    arc_small = c1 >= c2;
+  }
   if( r < 0 ) return;
   int rx = r, ry = r;
   if( asp < 256 ) ry = (int)(((int32_t)r * asp + 128) >> 8);
-  else if( asp > 256 ) rx = (int)(((int32_t)r * 256 + asp / 2) / asp);
+  else if( asp > 256 ) rx = (int)udiv( (uint32_t)r * 256 + asp / 2, asp );
   ellipse( cx, cy, rx, ry, mode, c );
 }
 
@@ -313,7 +519,7 @@ static void paint( int x, int y, uint8_t mode, uint8_t c ){
     int xl = x, xr = x;
     while( xl > 0 && !pixel( xl - 1, y ) ) xl--;
     while( xr < GFX_W - 1 && !pixel( xr + 1, y ) ) xr++;
-    for( int i=xl; i<=xr; i++ ) plot( i, y, mode, c );
+    hline( xl, xr, y, mode, c );
     for( int ny = y - 1; ny <= y + 1; ny += 2 ){
       if( (unsigned)ny >= GFX_H ) continue;
       bool run = false;
@@ -336,9 +542,92 @@ static void __not_in_flash_func(sprite_plane)( const uint8_t *p ){
   if( pl->on ) blit( 'X', &pats[pl->pat], pl->x, pl->y );
 }
 
+static inline uint32_t draw_op_len( const uint8_t *p ){
+  switch( p[0] ){
+    case 'P': return 7;
+    case 'N': return 11;
+    case 'Z': return 19;
+    default:  return 8u + 2u * p[7];
+  }
+}
+
+/* polyline: n steps (signed bytes) from (x, y). Each joint is drawn once
+   (XOR safe); a closed outline does not draw its start twice either */
+static uint32_t __not_in_flash_func(polyline)( const uint8_t *p ){
+  const int n = p[7];
+  const uint8_t mode = (uint8_t)(p[5] & (3 | DM_NOATTR)), c = p[6];
+  const int8_t *d = (const int8_t *)(p + 8);
+  int x = s16( p+1 ), y = s16( p+3 );
+  int ex = x, ey = y;
+  for( int i=0; i<n; i++ ){ ex += d[2*i]; ey += d[2*i+1]; }
+  const bool closed = n >= 2 && ex == x && ey == y;
+  for( int i=0; i<n; i++ ){
+    const int nx = x + d[2*i], ny = y + d[2*i+1];
+    int skip = i ? SKIP_FIRST : 0;
+    if( closed && i == n-1 ) skip |= SKIP_LAST;
+    line( x, y, nx, ny, mode, c, skip );
+    x = nx; y = ny;
+  }
+  return 8u + 2u * (uint32_t)n;
+}
+
+/* the drawing primitives that can be recorded: returns the packet length */
+static uint32_t __not_in_flash_func(draw_op)( const uint8_t *p ){
+  switch( p[0] ){
+    case 'P':
+      plot( s16( p+1 ), s16( p+3 ), p[5], p[6] );
+      return 7;
+    case 'N':
+      if( p[9] & (DM_BOX | DM_FILL) ) box( s16( p+1 ), s16( p+3 ), s16( p+5 ), s16( p+7 ), p[9], p[10] );
+      else line( s16( p+1 ), s16( p+3 ), s16( p+5 ), s16( p+7 ), p[9], p[10], 0 );
+      return 11;
+    case 'Z':
+      circle( p );
+      return 19;
+    default:                                          /* 'J'               */
+      return polyline( p );
+  }
+}
+
+static void NO_LIBCALLS __not_in_flash_func(rec_add)( const uint8_t *p, uint32_t n ){
+  if( rec_len + n > GFX_REC_SIZE ) return;          /* full: not recorded */
+  uint8_t *d = rec + rec_len;
+  for( uint32_t i=0; i<n; i++ ) d[i] = p[i];
+  rec_len += n;
+}
+
+/* draws the recorded packets again as erase: set -> clear, XOR -> XOR
+   (restores what was under it), clear -> skipped; attributes untouched */
+static void __not_in_flash_func(rec_erase)(void){
+  for( uint32_t pos=0; pos<rec_len; ){
+    uint8_t *p = rec + pos;
+    const int mi = (p[0] == 'N' || p[0] == 'Z') ? 9 : 5;
+    const uint8_t m = p[mi];
+    uint32_t n;
+    if( (m & 3) == DM_CLEAR ) n = draw_op_len( p );
+    else {
+      if( (m & 3) == DM_SET ) p[mi] = (uint8_t)((m & ~3u) | DM_CLEAR | DM_NOATTR);
+      else                    p[mi] = (uint8_t)(m | DM_NOATTR);
+      n = draw_op( p );
+    }
+    pos += n;
+  }
+  rec_len = 0;
+}
+
 /* executes one packet, returns its length */
 static uint32_t __not_in_flash_func(exec_op)( const uint8_t *p ){
   switch( p[0] ){
+    case 'P': case 'N': case 'Z': case 'J': {
+      const uint32_t n = draw_op( p );
+      if( rec_on ) rec_add( p, n );
+      return n;
+    }
+    case 'U':
+      if( p[1] & 1 ) rec_erase();
+      if( p[1] & 2 ) rec_len = 0;
+      rec_on = (p[1] & 2) != 0;
+      return 2;
     case 'M':
       if( p[3] < GFX_ROW_MODES )
         for( int r=p[1]; r<=p[2] && r<TERM_ROWS; r++ ) gfx_row_mode[r] = p[3];
@@ -349,6 +638,7 @@ static uint32_t __not_in_flash_func(exec_op)( const uint8_t *p ){
     case 'C': {
       uint32_t pat = p[1] * 0x01010101u;
       for( int i=0; i<GFX_PLANES; i++ ) planes[i].on = 0;
+      rec_len = 0;                                    /* nothing to erase   */
       uint32_t *b = (uint32_t *)gfx_bitmap;
       for( unsigned i=0; i<sizeof(gfx_bitmap)/4; i++ ) b[i] = pat;
       fill_attr( 0, 0, TERM_COLS, GFX_ATTR_ROWS, p[2], p[3] );
@@ -360,16 +650,6 @@ static uint32_t __not_in_flash_func(exec_op)( const uint8_t *p ){
     case 'X': case 'O': case 'E': case 'W':
       blit( p[0], &pats[p[1]], s16( p+2 ), s16( p+4 ) );
       return 6;
-    case 'P':
-      plot( s16( p+1 ), s16( p+3 ), p[5], p[6] );
-      return 7;
-    case 'N':
-      if( p[9] & (DM_BOX | DM_FILL) ) box( s16( p+1 ), s16( p+3 ), s16( p+5 ), s16( p+7 ), p[9], p[10] );
-      else line( s16( p+1 ), s16( p+3 ), s16( p+5 ), s16( p+7 ), p[9], p[10] );
-      return 11;
-    case 'Z':
-      circle( p );
-      return 19;
     case 'S':
       sprite_plane( p );
       return 7;
@@ -398,18 +678,35 @@ static void __not_in_flash_func(run_committed)( bool budget ){
   committed = false;
 }
 
+/* core 1 alive (counts vblanks) and core 0 waiting: finish the frame now */
+static volatile uint32_t vblanks;
+static volatile bool     rush;
+
 void __not_in_flash_func(gfx_vblank)(void){
-  if( committed ) run_committed( true );
+  vblanks++;
+  if( committed ) run_committed( !rush );
 }
 
 /* ------------------------------------------------------------------------
    Core 0 side
    ------------------------------------------------------------------------ */
-static void wait_idle(void){                  /* pending frame drawn          */
+/* Pending frame drawn. The frame is only ever executed by core 1 while it
+   runs: after one vblank of waiting, core 1 is asked to finish it in the next
+   vblank without the time budget (rush). Core 0 executes the frame itself
+   only when no vblank comes for WAIT_TIMEOUT_US (core 1 stopped): the two
+   cores never draw the same frame at the same time. */
+static void wait_idle(void){
 #ifdef VT_TARGET
-  const uint32_t t0 = NOW_US();
-  while( committed )
-    if( NOW_US() - t0 > WAIT_TIMEOUT_US ){ run_committed( false ); break; }
+  if( committed ){
+    const uint32_t v0 = vblanks;
+    uint32_t seen = v0, t0 = NOW_US();
+    while( committed ){
+      const uint32_t v = vblanks, now = NOW_US();
+      if( v != seen ){ seen = v; t0 = now; if( v != v0 ) rush = true; }
+      else if( now - t0 > WAIT_TIMEOUT_US ){ run_committed( false ); break; }
+    }
+    rush = false;
+  }
 #else
   if( committed ) run_committed( false );
 #endif
@@ -449,6 +746,8 @@ void gfx_reset(void){
   fill_attr( 0, 0, TERM_COLS, GFX_ATTR_ROWS, 15, 0 );
   memset( pats, 0, sizeof pats );
   memset( planes, 0, sizeof planes );
+  rec_len = 0;
+  rec_on = false;
   pool_used = 0;
   for( int b=0; b<GFX_TILE_BANKS; b++ ) memcpy( gfx_tiles[b], glyph_rows, sizeof gfx_tiles[b] );
   kbd_raw = false;
@@ -517,6 +816,9 @@ static bool header_done(void){
     case 'G':
       data_left = p[5];
       break;
+    case 'J':
+      data_left = 2u * p[7];
+      break;
     case 'D': {
       uint8_t id = p[1], w = p[2], h = p[3];
       data_left = (uint32_t)w * h;
@@ -555,14 +857,14 @@ static bool header_done(void){
       dispatch();
       return false;
   }
-  if( !data_left ){ if( p[0] == 'G' ) dispatch(); return false; }
+  if( !data_left ){ if( p[0] == 'G' || p[0] == 'J' ) dispatch(); return false; }
   in_data = true;
   return true;
 }
 
 static void data_byte( uint8_t c ){
   switch( pkt[0] ){
-    case 'G':
+    case 'G': case 'J':
       pkt[pkt_len++] = c;
       break;
     case 'T': {
@@ -597,7 +899,7 @@ bool gfx_feed( uint8_t c ){
     data_byte( c );
     if( --data_left ) return true;
     in_data = false;
-    if( pkt[0] == 'G' ) dispatch();
+    if( pkt[0] == 'G' || pkt[0] == 'J' ) dispatch();
     return false;
   }
   pkt[pkt_len++] = c;
