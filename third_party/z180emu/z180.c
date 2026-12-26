@@ -2866,13 +2866,14 @@ void cpu_reset_z180(device_t *device)
 }
 
 /* Handle PRT timers, decreasing them after 20 clocks and returning the new icount base that needs to be used for the next check */
+/*
 void clock_timers(struct z180_state *cpustate)
 {
 	cpustate->timer_cnt++;
 	if (cpustate->timer_cnt >= 20)
 	{
 		cpustate->timer_cnt = 0;
-		/* Programmable Reload Timer 0 */
+		// Programmable Reload Timer 0 
 		if(cpustate->IO_TCR & Z180_TCR_TDE0)
 		{
 			if(cpustate->tmdr_value[0] == 0)
@@ -2884,7 +2885,7 @@ void clock_timers(struct z180_state *cpustate)
 				cpustate->tmdr_value[0]--;
 		}
 
-		/* Programmable Reload Timer 1 */
+		// Programmable Reload Timer 1 
 		if(cpustate->IO_TCR & Z180_TCR_TDE1)
 		{
 			if(cpustate->tmdr_value[1] == 0)
@@ -2916,11 +2917,63 @@ void clock_timers(struct z180_state *cpustate)
 
 	}
 }
+*/
+void clock_timers(struct z180_state* cpustate)
+{
+	cpustate->timer_cnt++;
+
+	if (cpustate->timer_cnt < 20)
+		return;
+
+	cpustate->timer_cnt = 0;
+
+	/* Programmable Reload Timer 0 */
+	if (cpustate->IO_TCR & Z180_TCR_TDE0)
+	{
+		if (cpustate->tmdr_value[0] == 0)
+		{
+			cpustate->tmdr_value[0] =
+				cpustate->IO_RLDR0L |
+				(cpustate->IO_RLDR0H << 8);
+
+			cpustate->tif[0] = 1;
+		}
+		else
+		{
+			cpustate->tmdr_value[0]--;
+		}
+	}
+
+	/* Programmable Reload Timer 1 */
+	if (cpustate->IO_TCR & Z180_TCR_TDE1)
+	{
+		if (cpustate->tmdr_value[1] == 0)
+		{
+			cpustate->tmdr_value[1] =
+				cpustate->IO_RLDR1L |
+				(cpustate->IO_RLDR1H << 8);
+
+			cpustate->tif[1] = 1;
+		}
+		else
+		{
+			cpustate->tmdr_value[1]--;
+		}
+	}
+}
 
 int check_interrupts(struct z180_state *cpustate)
 {
 	int i;
 	int cycles = 0;
+
+	cpustate->int_pending[Z180_INT_PRT0] =
+		(cpustate->IO_TCR & Z180_TCR_TIE0) &&
+		cpustate->tif[0];
+
+	cpustate->int_pending[Z180_INT_PRT1] =
+		(cpustate->IO_TCR & Z180_TCR_TIE1) &&
+		cpustate->tif[1];
 
 	/* check for IRQs before each instruction */
 	if (cpustate->int_pending[0]) // TRAP
@@ -2946,6 +2999,7 @@ int check_interrupts(struct z180_state *cpustate)
 		if (cpustate->irq_state[2] != CLEAR_LINE && (cpustate->IO_ITC & Z180_ITC_ITE2) == Z180_ITC_ITE2)
 			cpustate->int_pending[Z180_INT_IRQ2] = 1;
 
+		/*
 		for (i = Z180_INT_IRQ0; i <= Z180_INT_MAX; i++)
 			if (cpustate->int_pending[i])
 			{
@@ -2953,6 +3007,22 @@ int check_interrupts(struct z180_state *cpustate)
 				cpustate->int_pending[i] = 0;
 				break;
 			}
+			*/
+		for (i = Z180_INT_IRQ0; i <= Z180_INT_MAX; i++)
+		{
+			if (cpustate->int_pending[i])
+			{
+				cycles += take_interrupt(cpustate, i);
+
+				if (i != Z180_INT_ASCI0 &&
+					i != Z180_INT_ASCI1)
+				{
+					cpustate->int_pending[i] = 0;
+				}
+
+				break;
+			}
+		}
 	}
 
 	return cycles;

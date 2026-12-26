@@ -5,7 +5,7 @@
    with bg2 = background pixel doubled, fx2 = (foreground ^ background) doubled.
 
    On the RP2040 the loop over the cells is render_m0plus.S (assembly, ~33
-   cycles per cell). render_line_c() is the portable version used by the host
+   cycles per cell). render_cells_c() is the portable version used by the host
    test-suite and for the rarely used DECSCNM reverse screen mode.
    ========================================================================== */
 #ifdef VT_TARGET
@@ -55,10 +55,10 @@ static void __not_in_flash_func(render_cursor)( uint32_t *o, cell_t c, const uin
   emit( o, bits, pal32[bg], pal32[fg] ^ pal32[bg] );
 }
 
-static void __not_in_flash_func(render_line_c)( uint32_t *o, const cell_t *cells, const uint8_t *grow, int gl ){
+static void __not_in_flash_func(render_cells_c)( uint32_t *o, const cell_t *cells, int n, const uint8_t *grow, int gl ){
   const bool rev = video_state.reverse;
   uint32_t last = 0xFFFFFFFFu, bg2 = 0, fx2 = 0;
-  for( int x=0; x<TERM_COLS; x++, o += 4 ){
+  for( int x=0; x<n; x++, o += 4 ){
     cell_t c = cells[x];
     if( (c >> 8) != last ){                 /* colours of a new run */
       last = c >> 8;
@@ -82,29 +82,57 @@ typedef struct {
 void render_cells_m0( uint32_t *out, const cell_t *cells, const cell_t *end, render_ctx_t *ctx );
 #endif
 
+/* (core 1 code: no memcpy for the little copies, the SDK keeps it in flash) */
+#if defined(__GNUC__) && !defined(__clang__)
+#define NO_LIBCALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NO_LIBCALLS
+#endif
+
+#ifdef VT_ASM_RENDER
+typedef render_ctx_t *ctxp_t;
+#else
+typedef void *ctxp_t;
+#endif
+
+/* n cells of a run, through the assembly loop when it can be used */
+static inline __attribute__((always_inline))
+void cells_out( uint32_t *o, const cell_t *c, int n, const uint8_t *grow, int gl, ctxp_t ctx ){
+#ifdef VT_ASM_RENDER
+  if( ctx ){ ctx->glyph_row = grow; render_cells_m0( o, c, c + n, ctx ); return; }
+#endif
+  render_cells_c( o, c, n, grow, gl );
+}
+
+/* bitmap cells c0 .. c0+n-1 of bitmap line by */
+static inline __attribute__((always_inline))
+void bitmap_cells( uint32_t *o, int c0, int n, int by, int gl, ctxp_t ctx ){
+  cells_out( o, gfx_attr[by / GFX_ATTR_H] + c0, n, gfx_bitmap[by], gl, ctx );
+}
+
 /* Scanline y is selected by the display mode of its row (gfx.h):
    text rows read the font, tile rows a tile bank, bitmap rows use the
    bitmap line as "glyph row" and attribute cells whose glyph = column. */
-void __not_in_flash_func(render_line)( uint32_t *out, int y ){
+void NO_LIBCALLS __not_in_flash_func(render_line)( uint32_t *out, int y ){
   const int row = y / GLYPH_H, gl = y % GLYPH_H;
   const uint8_t mode = video_state.gfx_off ? GFX_ROW_TEXT : gfx_row_mode[row];
-  const cell_t  *cells;
-  const uint8_t *grow;
+  const cell_t  *cells = 0;
+  const uint8_t *grow = 0;
   bool text = true;
+  int by = 0;
   if( mode == GFX_ROW_BITMAP ){
-    int by = y + gfx_scroll;
+    by = y + gfx_scroll;
     if( by >= GFX_H ) by -= GFX_H;
-    cells = gfx_attr[by / GFX_ATTR_H];
-    grow  = gfx_bitmap[by];
-    text  = false;
+    text = false;
   } else {
     cells = video_state.rows[row]->c;
     grow  = (mode >= GFX_ROW_TILES0) ? gfx_tiles[mode - GFX_ROW_TILES0][gl] : glyph_rows[gl];
   }
 
+  ctxp_t cp = 0;
 #ifdef VT_ASM_RENDER
+  render_ctx_t ctx;
   if( !video_state.reverse ){
-    render_ctx_t ctx;
     ctx.bg2 = ctx.fx2 = 0;
     ctx.last_key = 0xFFFFFFFFu;
     ctx.pal32 = pal32;
@@ -116,13 +144,61 @@ void __not_in_flash_func(render_line)( uint32_t *out, int y ){
       uint32_t or_m  = (((f & CELL_UNDERLINE) && ul) || ((f & CELL_STRIKE) && st)) ? 0xFF : 0x00;
       ctx.deco[f] = and_m | (or_m << 8);
     }
-    render_cells_m0( out, cells, cells + TERM_COLS, &ctx );
-  } else
+    cp = &ctx;
+  }
 #endif
-    render_line_c( out, cells, grow, gl );
+  if( text ){
+    cells_out( out, cells, TERM_COLS, grow, gl, cp );
+  } else if( gfx_ncband ){
+    /* column bands (version 6): each band's cells from its own bitmap
+       line, the others from by; no sideways scroll meanwhile */
+    const int nb = gfx_ncband;
+    int c = 0;
+    for( int i=0; i<nb; i++ ){
+      const gfx_cband_t b = gfx_cband[i];
+      if( b.c0 < c ) continue;                          /* (overlaps) */
+      if( b.c0 > c ) bitmap_cells( out + 4 * c, c, b.c0 - c, by, gl, cp );
+      int by2 = by + b.v;
+      if( by2 >= GFX_H ) by2 -= GFX_H;
+      bitmap_cells( out + 4 * b.c0, b.c0, b.n, by2, gl, cp );
+      c = b.c0 + b.n;
+    }
+    if( c < TERM_COLS ) bitmap_cells( out + 4 * c, c, TERM_COLS - c, by, gl, cp );
+    if( gfx_hflags & GFX_H_MASK )  out[0] = out[1] = out[2] = out[3] = 0;
+    if( gfx_hflags & GFX_H_MASKR ) out[316] = out[317] = out[318] = out[319] = 0;
+  } else {
+    /* horizontal scroll (version 5): screen x 0 shows bitmap x hs, the
+       bitmap wraps around; hs = the scroll + this line's own (GFX_H_LINES).
+       A cell is 4 words of 2 pixels; hs is even, so the fine part f is 0 - 3
+       words. The cell cut at the left edge goes through a small buffer: its
+       last 4 - f words start the line and its first f words end it (the
+       bitmap is 640 wide, so it is the same cell). */
+    const uint8_t hf = gfx_hflags;
+    int hs = gfx_hscroll;
+    if( hf & GFX_H_LINES ){
+      hs += gfx_hline[y];
+      if( hs >= GFX_W ) hs -= GFX_W;
+    }
+    const int cb = hs >> 3, f = (hs & 7) >> 1;
+    if( !f ){
+      bitmap_cells( out, cb, TERM_COLS - cb, by, gl, cp );
+      if( cb ) bitmap_cells( out + 4 * (TERM_COLS - cb), 0, cb, by, gl, cp );
+    } else {
+      uint32_t t[4];
+      bitmap_cells( t, cb, 1, by, gl, cp );
+      uint32_t *o = out;
+      for( int k=f; k<4; k++ ) *o++ = t[k];
+      if( cb + 1 < TERM_COLS ){ bitmap_cells( o, cb + 1, TERM_COLS - cb - 1, by, gl, cp ); o += 4 * (TERM_COLS - cb - 1); }
+      if( cb ){ bitmap_cells( o, 0, cb, by, gl, cp ); o += 4 * cb; }
+      for( int k=0; k<f; k++ ) *o++ = t[k];
+    }
+    if( hf & GFX_H_MASK )  out[0] = out[1] = out[2] = out[3] = 0;      /* the edges where */
+    if( hf & GFX_H_MASKR ) out[316] = out[317] = out[318] = out[319] = 0;  /* columns come in */
+  }
 
   if( text && video_state.cursor_on && video_state.cy == row ){
     int cx = video_state.cx;
     if( cx >= 0 && cx < TERM_COLS ) render_cursor( out + 4*cx, cells[cx], grow, gl );
   }
+  if( !video_state.gfx_off ) gfx_csprite_line( out, y );   /* colour sprites on top */
 }

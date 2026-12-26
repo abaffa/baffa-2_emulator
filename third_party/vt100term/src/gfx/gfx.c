@@ -6,6 +6,10 @@
      op  header bytes             data          frame-buffered
      M   r0 r1 mode               -             yes   row display modes
      V   lo hi                    -             yes   bitmap vertical scroll
+     B   lo hi flags              -             yes   bitmap horizontal scroll (v5)
+     h   first(2) n               n words       yes   scroll of each screen line (v5)
+     j   first(2) n(2) v(2)       -             yes   the same scroll for n lines (v5)
+     k   i c0 n v(2)              -             yes   column band i: n cells from c0 down v (v6)
      C   pattern fg bg            -             yes   clear bitmap + attributes
      A   x y w h fg bg            -             yes   colour attributes (8x8 blocks)
      X   id xlo xhi ylo yhi       -             yes   draw pattern, XOR
@@ -19,6 +23,9 @@
      P   x y mode c               -             yes   plot one pixel
      N   x1 y1 x2 y2 mode c       -             yes   line, box or filled box
      J   x y mode c n             n dx,dy pairs yes   polyline (signed byte steps)
+     I   img w h scale            (w+1)/2 x h   no    colour image, 4 bit pixels
+     Y   pal c0 .. c15            -             yes   colour sprite palette
+     H   n img pal x y            -             yes   colour sprite: place / hide
      U   flags                    -             yes   record / erase the drawing
      Z   cx cy r aspect mode c sx sy ex ey      yes   circle, ellipse or arc
      S   plane pat x y            -             yes   sprite plane: move (XOR)
@@ -61,6 +68,12 @@ cell_t   gfx_attr[GFX_ATTR_ROWS][TERM_COLS];
 uint8_t  gfx_tiles[GFX_TILE_BANKS][GLYPH_H][256];
 volatile uint8_t  gfx_row_mode[TERM_ROWS];
 volatile uint16_t gfx_scroll;
+volatile uint16_t gfx_hscroll;              /* even, 0 - 638 (version 5)     */
+volatile uint8_t  gfx_hflags;               /* GFX_H_WRAP, GFX_H_MASK ...    */
+uint16_t gfx_hline[GFX_H];                  /* line scroll (ESC _ h)         */
+gfx_cband_t gfx_cband[GFX_CBANDS];          /* column bands (ESC _ k)        */
+volatile uint8_t gfx_ncband;
+static gfx_cband_t cb_set[GFX_CBANDS];      /* (by index, as the host set them) */
 
 /* --- patterns ------------------------------------------------------------ */
 typedef struct { uint16_t off, cap; uint8_t w, h; } pattern_t;
@@ -86,6 +99,22 @@ static bool      kbd_raw;
 typedef struct { uint8_t pat, on; int16_t x, y; } plane_t;
 static plane_t   planes[GFX_PLANES];
 
+/* colour sprites (ESC _ I / Y / H, version 4): images of 4 bit pixels
+   (index 0 = transparent, 1-15 = a colour of the sprite's palette), each
+   pixel drawn sx x sy screen pixels (1, 2, 4 or 8). The renderer puts them
+   over the scanline, on top of text, tiles and bitmap, which they do not
+   change: nothing to erase, no XOR. Sprite n is over sprite n-1. */
+typedef struct { uint16_t off, cap; uint8_t w, h, sxs, sys; } cimage_t;
+typedef struct { uint8_t img, pal; int16_t x, y; } csprite_t;
+static cimage_t  cimgs[GFX_CIMAGES];
+static uint8_t   cpool[GFX_CPOOL_SIZE];
+static uint32_t  cpool_used;
+static uint8_t   cpal[GFX_CPALETTES][16];
+static csprite_t csprites[GFX_CSPRITES];
+static volatile uint8_t csp_list[GFX_CSPRITES];   /* the shown ones, in order */
+static volatile uint8_t csp_n;
+static uint8_t   csp_on[GFX_CSPRITES];
+
 /* recorded drawing (ESC _ U): copies of the P N Z J packets executed while
    recording, replayed as erase by the next U with bit 0 */
 static uint8_t   rec[GFX_REC_SIZE];
@@ -100,12 +129,14 @@ static int16_t   fstack[FILL_STACK][2];
 enum { F_BATCH = 1, F_DATA = 2 };
 typedef struct { char op; uint8_t hdr; uint8_t flags; } opdef_t;
 static const opdef_t ops[] = {
-  { 'M', 3, F_BATCH }, { 'V', 2, F_BATCH }, { 'C', 3, F_BATCH }, { 'A', 6, F_BATCH },
+  { 'M', 3, F_BATCH }, { 'V', 2, F_BATCH }, { 'B', 3, F_BATCH }, { 'C', 3, F_BATCH }, { 'A', 6, F_BATCH },
   { 'X', 5, F_BATCH }, { 'O', 5, F_BATCH }, { 'E', 5, F_BATCH }, { 'W', 5, F_BATCH },
   { 'G', 5, F_BATCH | F_DATA },
   { 'D', 3, F_DATA }, { 'L', 4, F_DATA }, { 'T', 3, F_DATA },
   { 'P', 6, F_BATCH }, { 'N', 10, F_BATCH }, { 'Z', 18, F_BATCH }, { 'S', 6, F_BATCH },
   { 'J', 7, F_BATCH | F_DATA }, { 'U', 1, F_BATCH },
+  { 'h', 3, F_BATCH | F_DATA }, { 'j', 6, F_BATCH }, { 'k', 5, F_BATCH },
+  { 'I', 4, F_DATA }, { 'Y', 17, F_BATCH }, { 'H', 7, F_BATCH },
   { 'F', 6, 0 }, { '?', 4, 0 },
   { '[', 0, 0 }, { ']', 1, 0 }, { 'K', 1, 0 }, { 'R', 0, 0 }, { 'Q', 0, 0 },
 };
@@ -154,7 +185,7 @@ static inline int wrap_h( int v ){
 #define A_ERASE(d, v, m) (d) &= (uint8_t)~(v)
 #define A_COPY(d, v, m) (d) = (uint8_t)(((d) & ~(m)) | (v))
 
-static void __not_in_flash_func(blit)( uint8_t op, const pattern_t *p, int x, int y ){
+static void __not_in_flash_func(blit1)( uint8_t op, const pattern_t *p, int x, int y ){
   const int w = p->w, h = p->h;
   if( !h ) return;
   const uint8_t *src = pool + p->off;
@@ -171,6 +202,17 @@ static void __not_in_flash_func(blit)( uint8_t op, const pattern_t *p, int x, in
     case 'E': BLIT_ROWS( A_ERASE ); break;
     default:  BLIT_ROWS( A_COPY );  break;
   }
+}
+
+/* with GFX_H_WRAP (ESC _ B, version 5) a pattern also wraps around the
+   bitmap horizontally: x taken mod 640, the part past the right edge drawn
+   again at the left. Without it, clipped as before */
+static void __not_in_flash_func(blit)( uint8_t op, const pattern_t *p, int x, int y ){
+  if( !(gfx_hflags & GFX_H_WRAP) ){ blit1( op, p, x, y ); return; }
+  while( x < 0 )      x += GFX_W;
+  while( x >= GFX_W ) x -= GFX_W;
+  blit1( op, p, x, y );
+  if( x + 8 * p->w > GFX_W ) blit1( op, p, x - GFX_W, y );
 }
 
 static void __not_in_flash_func(fill_attr)( int x, int y, int w, int h, uint8_t fg, uint8_t bg ){
@@ -533,6 +575,114 @@ static void paint( int x, int y, uint8_t mode, uint8_t c ){
   }
 }
 
+/* the list of shown colour sprites, in order of n (the renderer reads it) */
+static void __not_in_flash_func(csp_rebuild)(void){
+  uint8_t n = 0;
+  for( int i=0; i<GFX_CSPRITES; i++ ) if( csp_on[i] ) csp_list[n++] = (uint8_t)i;
+  csp_n = n;
+}
+static void csp_clear(void){
+  csp_n = 0;
+  memset( csp_on, 0, sizeof csp_on );
+}
+static void __not_in_flash_func(csprite_set)( const uint8_t *p ){
+  if( p[1] >= GFX_CSPRITES ) return;
+  csprite_t *sp = &csprites[p[1]];
+  sp->img = p[2];
+  sp->pal = (uint8_t)(p[3] & (GFX_CPALETTES - 1));
+  sp->x = s16( p+4 );
+  sp->y = s16( p+6 );
+  uint8_t on = p[2] < GFX_CIMAGES && cimgs[p[2]].w;
+  if( on != csp_on[p[1]] ){ csp_on[p[1]] = on; csp_rebuild(); }
+}
+
+#ifdef VT_ASM_RENDER
+void csprite_row4_m0( uint32_t *ow, const uint8_t *src, int nbytes, const uint32_t *cp );
+#endif
+/* the palettes as video pixels doubled in a word (refreshed every frame) */
+static uint32_t  cpal32[GFX_CPALETTES][16];
+static void __not_in_flash_func(cpal_refresh)(void){
+  for( int p=0; p<GFX_CPALETTES; p++ )
+    for( int i=0; i<16; i++ ) cpal32[p][i] = pal32[cpal[p][i]];
+}
+
+/* one pixel of colour c from x to x+sx-1, clipped to the line */
+static inline void cs_slow( uint16_t *o, int x, int sx, uint32_t c ){
+  int a = x < 0 ? 0 : x, b = x + sx;
+  if( b > SCREEN_W ) b = SCREEN_W;
+  for( ; a < b; a++ ) o[a] = (uint16_t)c;
+}
+
+/* the colour sprites over scanline y (screen coordinates); at most
+   GFX_CSP_LINE of them on one line (the time of a scanline) */
+#define GFX_CSP_LINE 8                 /* (render_check: 8 on a text line fit) */
+void __not_in_flash_func(gfx_csprite_line)( uint32_t *out, int y ){
+  const int n = csp_n;
+  uint16_t *o = (uint16_t *)out;
+  int drawn = 0;
+  for( int k=0; k<n; k++ ){
+    const csprite_t *sp = &csprites[csp_list[k]];
+    const cimage_t *im = &cimgs[sp->img];
+    const int dy = y - sp->y;
+    if( dy < 0 ) continue;
+    const int row = dy >> im->sys;
+    if( row >= im->h || !im->w ) continue;
+    if( ++drawn > GFX_CSP_LINE ) break;
+    const int sxs = im->sxs, sx = 1 << sxs, w = im->w;
+    const uint8_t *src = cpool + im->off + row * ((w + 1) >> 1);
+    const uint32_t *cp = cpal32[sp->pal];
+    int x = sp->x;
+    /* pixels i0..i1-1 lie wholly on the line; the ones cut by an edge go slowly */
+    int i0 = x >= 0 ? 0 : (-x + sx - 1) >> sxs;
+    int i1 = (SCREEN_W - x) >> sxs;
+    if( i1 > w ) i1 = w;
+    if( i0 > w || i1 < 0 ) continue;                  /* (all off the line) */
+    if( i0 > 0 ){                                     /* cut at the left   */
+      const int i = i0 - 1;
+      uint32_t v = src[i >> 1]; v = (i & 1) ? (v & 15) : (v >> 4);
+      if( v ) cs_slow( o, x + (i << sxs), sx, cp[v] );
+    }
+    if( i1 < w && i1 >= 0 ){                          /* cut at the right  */
+      uint32_t v = src[i1 >> 1]; v = (i1 & 1) ? (v & 15) : (v >> 4);
+      if( v ) cs_slow( o, x + (i1 << sxs), sx, cp[v] );
+    }
+    int i = i0, xi = x + (i0 << sxs);
+    if( sxs == 2 && !(xi & 1) ){                      /* 4 pixels: 2 words */
+      uint32_t *ow = (uint32_t *)(o + xi);
+      if( (i & 1) && i < i1 ){                        /* to a byte start   */
+        uint32_t v = src[i >> 1] & 15;
+        if( v ){ ow[0] = ow[1] = cp[v]; }
+        ow += 2; i++;
+      }
+      const uint8_t *b = src + (i >> 1);
+#ifdef VT_ASM_RENDER
+      const int nb = (i1 - i) >> 1;                   /* whole bytes       */
+      csprite_row4_m0( ow, b, nb, cp );
+      ow += 4 * nb; b += nb; i += 2 * nb;
+#else
+      for( ; i + 1 < i1; i += 2, ow += 4 ){
+        const uint32_t v = *b++;
+        if( v >> 4 ){ const uint32_t c = cp[v >> 4]; ow[0] = c; ow[1] = c; }
+        if( v & 15 ){ const uint32_t c = cp[v & 15]; ow[2] = c; ow[3] = c; }
+      }
+#endif
+      if( i < i1 ){ const uint32_t v = *b >> 4; if( v ){ ow[0] = ow[1] = cp[v]; } }
+    } else if( sxs && !(xi & 1) ){                    /* 2^s pixels: words */
+      const int wpp = sx >> 1;
+      uint32_t *ow = (uint32_t *)(o + xi);
+      for( ; i < i1; i++, ow += wpp ){
+        uint32_t v = src[i >> 1]; v = (i & 1) ? (v & 15) : (v >> 4);
+        if( v ){ const uint32_t c = cp[v]; for( int q=0; q<wpp; q++ ) ow[q] = c; }
+      }
+    } else {                                          /* 1 pixel or odd x  */
+      for( ; i < i1; i++, xi += sx ){
+        uint32_t v = src[i >> 1]; v = (i & 1) ? (v & 15) : (v >> 4);
+        if( v ){ const uint16_t c = (uint16_t)cp[v]; for( int q=0; q<sx; q++ ) o[xi+q] = c; }
+      }
+    }
+  }
+}
+
 static void __not_in_flash_func(sprite_plane)( const uint8_t *p ){
   if( p[1] >= GFX_PLANES ) return;
   plane_t *pl = &planes[p[1]];
@@ -549,6 +699,17 @@ static inline uint32_t draw_op_len( const uint8_t *p ){
     case 'Z': return 19;
     default:  return 8u + 2u * p[7];
   }
+}
+
+/* the bands set (n > 0) into gfx_cband, by first column */
+static void cband_sort(void){
+  gfx_cband_t t[GFX_CBANDS];
+  int n = 0;
+  for( int i=0; i<GFX_CBANDS; i++ ) if( cb_set[i].n ) t[n++] = cb_set[i];
+  for( int i=1; i<n; i++ )
+    for( int j=i; j>0 && t[j].c0 < t[j-1].c0; j-- ){ gfx_cband_t u = t[j]; t[j] = t[j-1]; t[j-1] = u; }
+  for( int i=0; i<n; i++ ) gfx_cband[i] = t[i];
+  gfx_ncband = (uint8_t)n;
 }
 
 /* polyline: n steps (signed bytes) from (x, y). Each joint is drawn once
@@ -635,9 +796,50 @@ static uint32_t __not_in_flash_func(exec_op)( const uint8_t *p ){
     case 'V':
       gfx_scroll = (uint16_t)wrap_h( u16( p+1 ) );
       return 3;
+    case 'h': {                                       /* version 5: lines  */
+      const int f0 = u16( p+1 ), n = p[3];
+      for( int i=0; i<n; i++ ){
+        int v = s16( p + 4 + 2*i );
+        while( v < 0 )      v += GFX_W;
+        while( v >= GFX_W ) v -= GFX_W;
+        if( f0 + i < GFX_H ) gfx_hline[f0 + i] = (uint16_t)(v & ~1);
+      }
+      return 4u + 2u * (uint32_t)n;
+    }
+    case 'j': {                                       /* a band of lines   */
+      int v = s16( p+5 );
+      while( v < 0 )      v += GFX_W;
+      while( v >= GFX_W ) v -= GFX_W;
+      const int f0 = u16( p+1 );
+      int n = u16( p+3 );
+      if( f0 + n > GFX_H ) n = GFX_H - f0;
+      for( int i=0; i<n; i++ ) gfx_hline[f0 + i] = (uint16_t)(v & ~1);
+      return 7;
+    }
+    case 'k': {                                       /* version 6: columns */
+      const int i = p[1];
+      if( i < GFX_CBANDS ){
+        int c0 = p[2], n = p[3], v = s16( p+4 );
+        while( v < 0 )      v += GFX_H;
+        while( v >= GFX_H ) v -= GFX_H;
+        if( c0 >= TERM_COLS ) n = 0;
+        if( c0 + n > TERM_COLS ) n = TERM_COLS - c0;
+        cb_set[i].c0 = (uint8_t)c0; cb_set[i].n = (uint8_t)n; cb_set[i].v = (uint16_t)v;
+        cband_sort();
+      }
+      return 6;
+    }
+    case 'B': {                                       /* version 5         */
+      int v = (int)u16( p+1 );
+      while( v >= GFX_W ) v -= GFX_W;
+      gfx_hscroll = (uint16_t)(v & ~1);               /* 2 pixel steps     */
+      gfx_hflags = p[3];
+      return 4;
+    }
     case 'C': {
       uint32_t pat = p[1] * 0x01010101u;
       for( int i=0; i<GFX_PLANES; i++ ) planes[i].on = 0;
+      csp_clear();                                    /* (screen cleared)   */
       rec_len = 0;                                    /* nothing to erase   */
       uint32_t *b = (uint32_t *)gfx_bitmap;
       for( unsigned i=0; i<sizeof(gfx_bitmap)/4; i++ ) b[i] = pat;
@@ -653,6 +855,14 @@ static uint32_t __not_in_flash_func(exec_op)( const uint8_t *p ){
     case 'S':
       sprite_plane( p );
       return 7;
+    case 'Y':
+      if( p[1] < GFX_CPALETTES )
+        for( int i=0; i<16; i++ ) cpal[p[1]][i] = p[2+i];
+      cpal_refresh();
+      return 18;
+    case 'H':
+      csprite_set( p );
+      return 8;
     case 'G': {
       int col = p[1], row = p[2], n = p[5];
       if( row < TERM_ROWS ){
@@ -684,6 +894,7 @@ static volatile bool     rush;
 
 void __not_in_flash_func(gfx_vblank)(void){
   vblanks++;
+  cpal_refresh();                       /* (the terminal palette may change) */
   if( committed ) run_committed( !rush );
 }
 
@@ -742,10 +953,20 @@ void gfx_reset(void){
   open_len = 0;
   for( int r=0; r<TERM_ROWS; r++ ) gfx_row_mode[r] = GFX_ROW_TEXT;
   gfx_scroll = 0;
+  gfx_hscroll = 0;
+  gfx_hflags = 0;
+  memset( gfx_hline, 0, sizeof gfx_hline );
+  memset( cb_set, 0, sizeof cb_set );
+  cband_sort();
   memset( gfx_bitmap, 0, sizeof gfx_bitmap );
   fill_attr( 0, 0, TERM_COLS, GFX_ATTR_ROWS, 15, 0 );
   memset( pats, 0, sizeof pats );
   memset( planes, 0, sizeof planes );
+  csp_clear();
+  memset( cimgs, 0, sizeof cimgs );
+  cpool_used = 0;
+  for( int i=0; i<16; i++ ) cpal[0][i] = cpal[1][i] = cpal[2][i] = cpal[3][i] = (uint8_t)i;
+  cpal_refresh();
   rec_len = 0;
   rec_on = false;
   pool_used = 0;
@@ -808,6 +1029,11 @@ static void dispatch(void){
   }
 }
 
+/* the packets whose data go with them into the frame */
+static inline bool keeps_data( uint8_t op ){
+  return op == 'G' || op == 'J' || op == 'h';
+}
+
 /* header complete: start the data stream, or dispatch */
 static bool header_done(void){
   const uint8_t *p = pkt;
@@ -818,6 +1044,9 @@ static bool header_done(void){
       break;
     case 'J':
       data_left = 2u * p[7];
+      break;
+    case 'h':
+      data_left = 2u * p[3];
       break;
     case 'D': {
       uint8_t id = p[1], w = p[2], h = p[3];
@@ -836,6 +1065,28 @@ static bool header_done(void){
       dst = pool + pt->off;
       dst_size = size;
       pt->w = w; pt->h = h;
+      break;
+    }
+    case 'I': {
+      uint8_t id = p[1], w = p[2], h = p[3];
+      data_left = (uint32_t)((w + 1) / 2) * h;
+      wait_idle();
+      if( id >= GFX_CIMAGES ) break;
+      cimage_t *im = &cimgs[id];
+      im->w = 0;
+      if( !w || !h ) break;
+      uint32_t size = data_left;
+      if( im->cap < size ){
+        if( cpool_used + size > GFX_CPOOL_SIZE ) break;   /* memory full: ignored */
+        im->off = (uint16_t)cpool_used;
+        im->cap = (uint16_t)size;
+        cpool_used += size;
+      }
+      dst = cpool + im->off;
+      dst_size = size;
+      im->w = w; im->h = h;
+      im->sxs = (uint8_t)(p[4] & 3);             /* scale: 1 << bits 0-1 */
+      im->sys = (uint8_t)((p[4] >> 4) & 3);      /*        1 << bits 4-5 */
       break;
     }
     case 'L': {
@@ -857,14 +1108,14 @@ static bool header_done(void){
       dispatch();
       return false;
   }
-  if( !data_left ){ if( p[0] == 'G' || p[0] == 'J' ) dispatch(); return false; }
+  if( !data_left ){ if( keeps_data( p[0] ) ) dispatch(); return false; }
   in_data = true;
   return true;
 }
 
 static void data_byte( uint8_t c ){
   switch( pkt[0] ){
-    case 'G': case 'J':
+    case 'G': case 'J': case 'h':
       pkt[pkt_len++] = c;
       break;
     case 'T': {
@@ -899,7 +1150,7 @@ bool gfx_feed( uint8_t c ){
     data_byte( c );
     if( --data_left ) return true;
     in_data = false;
-    if( pkt[0] == 'G' || pkt[0] == 'J' ) dispatch();
+    if( keeps_data( pkt[0] ) ) dispatch();
     return false;
   }
   pkt[pkt_len++] = c;
